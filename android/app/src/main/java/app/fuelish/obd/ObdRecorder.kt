@@ -45,6 +45,9 @@ class ObdRecorder(
     /** This adapter's PIDs-per-request limit from earlier stalls; lowered here when it stalls again. */
     val limit: BatchLimit = BatchLimit(),
     private val onLimitChanged: (BatchLimit) -> Unit = {},
+    /** What this adapter's last full start found (see [ObdProfile]); null on a first start. */
+    private var profile: ObdProfile? = null,
+    private val onProfile: (ObdProfile) -> Unit = {},
 ) {
     @Volatile var status = ObdStatus()
         private set
@@ -168,7 +171,12 @@ class ObdRecorder(
                 sleep(5_000)
                 continue
             }
-            if (cfg.optBoolean("benchmark", true)) benchmark(session)
+            if (cfg.optBoolean("benchmark", true) && !reuseBenchmark(session)) {
+                benchmark(session)
+                if (cfg.optInt("maxPidsPerRequest", 0) == 0) {
+                    profile = ObdProfile(protocol, mainEcu, supported.toSet(), engineOnly, maxBatch).also(onProfile)
+                }
+            }
             known = Known(protocol, engineOnly)
             poll(session)
         }
@@ -198,14 +206,18 @@ class ObdRecorder(
         )
     }
 
-    /** [protocol]: the one this recording already found (ATSP n instead of the configured search). */
+    /**
+     * [protocol]: the one this recording already found (ATSP n instead of the configured search).
+     * Otherwise, with the configured search left on auto, the one this adapter's car used last time is
+     * tried first (ATSP A n), skipping the ~5 s search.
+     */
     private fun initAdapter(s: ElmSession, protocol: Int? = null) {
         setState("initializing")
         val z = s.cmd("ATZ", 5_000)
         if (z.status == ElmStatus.TIMEOUT) throw ObdDisconnected("adapter did not answer ATZ")
         sleep(500)
         for (c in listOf("ATE0", "ATL0", "ATS0", "ATH1", "ATAT1")) s.cmd(c)
-        s.cmd("ATSP" + (protocol?.let { Integer.toHexString(it).uppercase() } ?: cfg.optString("protocol", "0").uppercase()))
+        s.cmd("ATSP" + (protocol?.let { Integer.toHexString(it).uppercase() } ?: searchProtocol()))
         val info = JSONObject()
         for (c in listOf("ATI", "AT@1", "STI", "STDI", "ATRV")) {
             val r = s.cmd(c)
@@ -215,6 +227,12 @@ class ObdRecorder(
         val adapterName = info.optString("STDI").ifEmpty { info.optString("ATI") }
         status = status.copy(adapter = adapterName, adapterVolts = info.optString("ATRV"))
         event("adapter_ready", info.toString())
+    }
+
+    private fun searchProtocol(): String {
+        val configured = cfg.optString("protocol", "0").uppercase()
+        val last = profile?.protocol ?: return configured
+        return if (configured == "0") "A" + Integer.toHexString(last).uppercase() else configured
     }
 
     /** Returns false if the car does not answer (ignition off, wrong protocol, ...). */
@@ -344,6 +362,36 @@ class ObdRecorder(
             s.cmd("ATCP18")
             s.cmd("ATSHDB33F1")
         } else s.cmd("ATSH7DF")
+    }
+
+    /**
+     * Uses the last benchmark of this adapter's car instead of running one (see [ObdProfile]), when
+     * discovery found the same car and it hasn't been reused [ObdProfile.REBENCH_AFTER] times.
+     * Records an `obd_bench` saying so. False: benchmark as usual.
+     */
+    private fun reuseBenchmark(s: ElmSession): Boolean {
+        val p = profile ?: return false
+        if (cfg.optInt("maxPidsPerRequest", 0) > 0 || p.uses >= ObdProfile.REBENCH_AFTER) return false
+        if (!p.sameCar(protocol, mainEcu, supported)) return false
+        val mode = cfg.optString("engineOnly", "auto")
+        val engine = p.engineOnly && mode != "off" && canAddressEngineOnly()
+        if (engine) {
+            if (!engineOnlyAddress(s)) {
+                allEcus(s)
+                return false
+            }
+        }
+        engineOnly = engine
+        maxBatch = if (limit.cap > 0) minOf(p.batch, limit.cap) else p.batch
+        profile = p.copy(uses = p.uses + 1).also(onProfile)
+        val bench = JSONObject().put("remembered", true).put("uses", p.uses + 1)
+            .put("addressing", if (engine) "engine_only" else "all_ecus").put("chosenBatch", maxBatch)
+        if (limit.cap > 0) bench.put("stallLimit", limit.cap)
+        summary.put("benchmark", bench)
+        val now = nanoTime()
+        sink.emit("obd_bench", now, JsonLine("obd_bench").n("rx", now).raw("b", bench.toString()).build())
+        status = status.copy(maxBatch = maxBatch)
+        return true
     }
 
     private fun benchmark(s: ElmSession) {

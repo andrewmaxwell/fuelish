@@ -105,7 +105,9 @@ multi-PID request the ECU answers fully. After that it polls with an earliest-de
 (RPM, speed, MAF/MAP, throttle, load, pedal) use all spare bus time, while medium (500 ms) and slow (5 s) PIDs get
 their turn. When multi-PID requests work, the slow PIDs ride along in otherwise-empty slots. The benchmark also tries
 addressing the engine ECU alone (some cars, like the Civic, have a transmission ECU that answers half the requests
-with copies of the engine's values) and keeps that if it's faster and nothing is lost. When the adapter stalls mid-reply (the MX+ does, a few drives in ten), the app asks
+with copies of the engine's values) and keeps that if it's faster and nothing is lost. The next drive with the same adapter starts on what this found: the adapter tries the car's protocol first
+(`ATSP A<n>`, still searching if it fails) and, when discovery shows the same car, the benchmark is reused (measured
+again every 20 drives), so engine data starts a few seconds into the drive instead of ~17. When the adapter stalls mid-reply (the MX+ does, a few drives in ten), the app asks
 for one PID fewer per request from then on, down to 3, and one more again after 10 drives without a stall. Every exchange is logged raw
 (`obd_raw`) beside the decoded values (`obd`, with unit and source bytes). Supported PIDs the decoder doesn't know are
 still polled and stored as raw bytes.

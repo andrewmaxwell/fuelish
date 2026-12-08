@@ -232,6 +232,8 @@ class RecorderService : Service() {
                 o, { BluetoothSppTransport.connect(ctx, address) }, writer, SystemClock::elapsedRealtimeNanos,
                 limit = Prefs.obdBatchLimit(ctx, address),
                 onLimitChanged = { Prefs.setObdBatchLimit(ctx, address, it) },
+                profile = Prefs.obdProfile(ctx, address),
+                onProfile = { Prefs.setObdProfile(ctx, address, it) },
             ).also { it.start() }
         }
 

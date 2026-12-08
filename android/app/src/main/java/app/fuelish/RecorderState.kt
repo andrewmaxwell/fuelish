@@ -205,6 +205,10 @@ object Prefs {
         app.fuelish.obd.BatchLimit(sp(c).getInt("obdBatchCap:$address", 0), sp(c).getInt("obdCleanDrives:$address", 0))
     fun setObdBatchLimit(c: Context, address: String, l: app.fuelish.obd.BatchLimit) =
         sp(c).edit().putInt("obdBatchCap:$address", l.cap).putInt("obdCleanDrives:$address", l.cleanDrives).apply()
+    /** What an adapter's last full start found about its car (see ObdProfile). */
+    fun obdProfile(c: Context, address: String) = app.fuelish.obd.ObdProfile.parse(sp(c).getString("obdProfile:$address", null))
+    fun setObdProfile(c: Context, address: String, p: app.fuelish.obd.ObdProfile) =
+        sp(c).edit().putString("obdProfile:$address", p.toJson()).apply()
     /** Latest regional gas prices for the spoken summary: {"fetchedMs", "prices": {region: $/gal}} (see GasPrice). */
     fun gasPrices(c: Context): String? = sp(c).getString("gasPrices", null)
     fun setGasPrices(c: Context, json: String) = sp(c).edit().putString("gasPrices", json).apply()

@@ -37,7 +37,7 @@ data class ElmResponse(
  */
 object ElmAllowlist {
     private val allowed = listOf(
-        Regex("AT(Z|WS|D|E[01]|L[01]|S[01]|H[01]|SP[0-9A-C]|TP[0-9A-C]|DPN?|RV|I|@1|AT[012]|ST[0-9A-F]{2}|CAF[01]|M0)"),
+        Regex("AT(Z|WS|D|E[01]|L[01]|S[01]|H[01]|SPA?[0-9A-C]|TP[0-9A-C]|DPN?|RV|I|@1|AT[012]|ST[0-9A-F]{2}|CAF[01]|M0)"),
         // Request header / CAN priority: only where a request goes (one ECU or all), never what it asks.
         Regex("AT(SH([0-9A-F]{3}|[0-9A-F]{6})|CP[0-9A-F]{2})"),
         Regex("ST(I|DI|SN)"),

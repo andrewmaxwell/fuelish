@@ -46,7 +46,7 @@ class ObdTest {
         for (bad in listOf("04", "0400", "08", "2E1234", "3101", "ATMA", "ATPP", "10 03", "STPX", "ATBRD")) {
             assertThrows(bad, IllegalArgumentException::class.java) { ElmAllowlist.check(bad) }
         }
-        for (ok in listOf("ATZ", "ATSP0", "0100", "010C0D11", "0902", "03", "STDI", "ATRV")) ElmAllowlist.check(ok)
+        for (ok in listOf("ATZ", "ATSP0", "ATSPA7", "0100", "010C0D11", "0902", "03", "STDI", "ATRV")) ElmAllowlist.check(ok)
     }
 
     @Test
@@ -166,10 +166,13 @@ class ObdTest {
         fun streams() = synchronized(lines) { lines.map { it.first } }
     }
 
-    private fun runRecorder(fake: FakeElm, cfgOverride: String = "{}", until: (CollectSink) -> Boolean): Pair<ObdRecorder, CollectSink> {
+    private fun runRecorder(
+        fake: FakeElm, cfgOverride: String = "{}", profile: ObdProfile? = null, onProfile: (ObdProfile) -> Unit = {},
+        until: (CollectSink) -> Boolean,
+    ): Pair<ObdRecorder, CollectSink> {
         val cfg = Config.parse("""{"obd": $cfgOverride}""").obd
         val sink = CollectSink()
-        val rec = ObdRecorder(cfg, { fake }, sink, System::nanoTime, sleep = { Thread.sleep(minOf(it, 20)) })
+        val rec = ObdRecorder(cfg, { fake }, sink, System::nanoTime, sleep = { Thread.sleep(minOf(it, 20)) }, profile = profile, onProfile = onProfile)
         rec.start()
         val deadline = System.currentTimeMillis() + 10_000
         while (!until(sink) && System.currentTimeMillis() < deadline) Thread.sleep(10)
@@ -435,5 +438,46 @@ class ObdTest {
         assertEquals(4, bench.getInt("chosenBatch"))
         assertEquals(4, bench.getInt("stallLimit"))
         assertTrue(elm.received.filter { it.startsWith("01") }.all { (it.length - 2) / 2 <= 4 })
+    }
+
+    private fun benchTrials(sent: List<String>) = sent.count { it == "010C" }
+
+    @Test
+    fun aSecondStartTriesTheKnownProtocolFirstAndReusesTheBenchmark() {
+        val saved = mutableListOf<ObdProfile>()
+        val first = FakeElm()
+        runRecorder(first, onProfile = { saved += it }) { s -> s.streams().count { it == "obd:rpm" } >= 5 }
+        assertTrue("ATSP0" in first.received)
+        assertTrue(benchTrials(first.received) >= 10)
+        val p = saved.single()
+        assertEquals(6, p.protocol)
+        assertEquals("7E8", p.mainEcu)
+        assertEquals(0, p.uses)
+        assertEquals(p, ObdProfile.parse(p.toJson()))
+
+        val again = mutableListOf<ObdProfile>()
+        val second = FakeElm()
+        val (_, sink) = runRecorder(second, profile = p, onProfile = { again += it }) { s -> s.streams().count { it == "obd:rpm" } >= 5 }
+        assertTrue("sent: ${second.received}", "ATSPA6" in second.received && "ATSP0" !in second.received)
+        assertEquals(0, benchTrials(second.received))
+        assertTrue(sink.streams().count { it == "obd:rpm" } >= 5)
+        assertEquals(1, sink.streams().count { it == "obd_discovery" })
+        val bench = JSONObject(sink.lines.first { it.first == "obd_bench" }.second).getJSONObject("b")
+        assertTrue(bench.getBoolean("remembered"))
+        assertEquals(p.batch, bench.getInt("chosenBatch"))
+        assertEquals(listOf(1), again.map { it.uses })
+        second.received.forEach { ElmAllowlist.check(it) }
+    }
+
+    @Test
+    fun aDifferentCarOrAnOldBenchmarkIsMeasuredAgain() {
+        val p = ObdProfile(6, "7E8", setOf(0x0C, 0x0D), engineOnly = false, batch = 6)
+        for (profile in listOf(p, p.copy(supported = FakeElm().supported, uses = ObdProfile.REBENCH_AFTER))) {
+            val saved = mutableListOf<ObdProfile>()
+            val fake = FakeElm()
+            runRecorder(fake, profile = profile, onProfile = { saved += it }) { s -> s.streams().count { it == "obd:rpm" } >= 5 }
+            assertTrue(benchTrials(fake.received) >= 10)
+            assertEquals(0, saved.single().uses)
+        }
     }
 }
