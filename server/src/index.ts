@@ -653,13 +653,22 @@ export function haversine(la1: number, lo1: number, la2: number, lo2: number): n
   return 2 * 6_371_000 * Math.asin(Math.sqrt(a));
 }
 
+// A phone recording uploads its metadata at least every few minutes. One still "recording" that
+// hasn't been heard from in this long was abandoned (the phone lost or deleted its copy, as a
+// discarded drive once did after uploading part of itself), so it's shown as interrupted instead of
+// live forever. Only how it's shown: the stored status is left alone, so a late upload still lands.
+export const STALE_RECORDING_MS = 6 * 3600_000;
+export function shownStatus(status: string, updatedAtMs: number, nowMs: number): string {
+  return status === "recording" && nowMs - updatedAtMs > STALE_RECORDING_MS ? "interrupted" : status;
+}
+
 function recordingRow(r: any) {
   const meta = JSON.parse(r.meta_json);
   return {
     id: r.id,
     deviceId: r.device_id,
     userId: r.user_id ?? null,
-    status: r.status,
+    status: shownStatus(r.status, r.updated_at_ms, Date.now()),
     startedWallMs: r.started_at_ms,
     endedWallMs: r.ended_at_ms,
     driveEndWallMs: driveEndMs(meta, r.ended_at_ms),

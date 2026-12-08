@@ -129,6 +129,16 @@ describe("integrity", () => {
     expect(d.recording).toMatchObject({ status: "stopped", chunkCount: 2 });
   });
 
+  it("shows a recording its phone abandoned as interrupted, and still lets a late upload finish it", async () => {
+    await put("r_stale", { rev: 1 });
+    const status = async () => ((await (await call("/recordings/r_stale", { headers: WEB })).json()) as any).recording.status;
+    expect(await status()).toBe("recording");
+    await env.DB.prepare("UPDATE recordings SET updated_at_ms = ? WHERE id = 'r_stale'").bind(Date.now() - 7 * 3600_000).run();
+    expect(await status()).toBe("interrupted");
+    await put("r_stale", { rev: 2, status: "stopped", endedWallMs: 2000, chunkCount: 0 });
+    expect(await status()).toBe("stopped");
+  });
+
   it("calls a recording complete only with every expected seq, and refuses seqs past the end", async () => {
     await put("r3", {});
     for (const seq of [0, 2]) {

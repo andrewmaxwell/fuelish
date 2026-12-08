@@ -376,4 +376,64 @@ class ObdTest {
         assertTrue("sent: $second", second.none { it == "0900" || it == "03" })
         second.forEach { ElmAllowlist.check(it) }
     }
+
+    @Test
+    fun batchLimitStepsDownOnStallsAndBackUpAfterCleanDrives() {
+        val l = BatchLimit()
+        assertEquals(5, l.afterStall(6))
+        assertEquals(4, l.afterStall(6)) // still asking 6 this drive: the cap goes on down from 5
+        l.afterStall(4); l.afterStall(3)
+        assertEquals(BatchLimit.MIN, l.cap)
+        l.afterDrive(polled = true, stalls = 1)
+        l.afterDrive(polled = false, stalls = 0)
+        assertEquals(0, l.cleanDrives)
+        repeat(BatchLimit.RAISE_AFTER) { l.afterDrive(polled = true, stalls = 0) }
+        assertEquals(4, l.cap)
+        repeat(2 * BatchLimit.RAISE_AFTER) { l.afterDrive(polled = true, stalls = 0) }
+        assertEquals(0, l.cap) // back to the benchmark's own choice
+        // Small requests never set a limit.
+        assertEquals(0, BatchLimit().afterStall(2))
+    }
+
+    @Test
+    fun aStallAsksForFewerPidsPerRequestAfterward() {
+        val fakes = mutableListOf<FakeElm>()
+        val cfg = Config.parse("""{"obd": {"requestTimeoutMs": 150}}""").obd
+        val sink = CollectSink()
+        val saved = mutableListOf<Int>()
+        val rec = ObdRecorder(cfg, { FakeElm().also { synchronized(fakes) { fakes += it } } }, sink, System::nanoTime,
+            sleep = { Thread.sleep(minOf(it, 20)) }, onLimitChanged = { saved += it.cap })
+        rec.start()
+        val deadline = System.currentTimeMillis() + 10_000
+        while (sink.streams().count { it == "obd:rpm" } < 10 && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        val asked = rec.status.maxBatch
+        synchronized(fakes) { fakes[0] }.stall = true
+        while (synchronized(fakes) { fakes.size } < 2 && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        val second = synchronized(fakes) { fakes[1] }
+        while (runCatching { second.received.toList() }.getOrDefault(emptyList()).count { it.startsWith("01") && it.length > 4 } < 20 && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        rec.stop()
+
+        assertEquals(6, asked)
+        assertEquals(1, rec.stalls)
+        assertEquals(listOf(5), saved)
+        assertTrue("batch_lowered" in events(sink))
+        val polls = second.received.filter { it.startsWith("01") && it != "0100" }
+        assertTrue("sent: $polls", polls.isNotEmpty() && polls.all { (it.length - 2) / 2 <= 5 })
+    }
+
+    @Test
+    fun benchmarkTriesNoMoreThanTheLearnedLimit() {
+        val elm = FakeElm()
+        val cfg = Config.parse(null).obd
+        val sink = CollectSink()
+        val rec = ObdRecorder(cfg, { elm }, sink, System::nanoTime, sleep = { Thread.sleep(minOf(it, 20)) }, limit = BatchLimit(cap = 4))
+        rec.start()
+        val deadline = System.currentTimeMillis() + 10_000
+        while ("obd_bench" !in sink.streams() && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        rec.stop()
+        val bench = JSONObject(sink.lines.first { it.first == "obd_bench" }.second).getJSONObject("b")
+        assertEquals(4, bench.getInt("chosenBatch"))
+        assertEquals(4, bench.getInt("stallLimit"))
+        assertTrue(elm.received.filter { it.startsWith("01") }.all { (it.length - 2) / 2 <= 4 })
+    }
 }

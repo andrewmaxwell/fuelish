@@ -175,4 +175,7 @@ object ObdParser {
     private fun Char.isHex() = this in '0'..'9' || this in 'A'..'F' || this in 'a'..'f'
 }
 
-class ObdDisconnected(msg: String, cause: Throwable? = null) : IOException(msg, cause)
+open class ObdDisconnected(msg: String, cause: Throwable? = null) : IOException(msg, cause)
+
+/** The link is up but the adapter stopped answering mid-request (see [BatchLimit]). */
+class ObdStalled(msg: String) : ObdDisconnected(msg)

@@ -33,7 +33,8 @@ data class ObdStatus(
  * more comes back, and in 39 recorded drives the same connection never answered again. So two
  * timeouts in a row reconnect at once, and the new connection picks up with what this recording
  * already found (protocol, PIDs, request size, addressing) instead of searching and benchmarking
- * again, which took ~9 s of the ~35 s each stall cost.
+ * again, which took ~9 s of the ~35 s each stall cost. Each stall also asks for fewer PIDs per
+ * request from then on ([limit], kept across drives through [onLimitChanged]).
  */
 class ObdRecorder(
     private val cfg: JSONObject,
@@ -41,12 +42,23 @@ class ObdRecorder(
     private val sink: RecordSink,
     private val nanoTime: () -> Long,
     private val sleep: (Long) -> Unit = { Thread.sleep(it) },
+    /** This adapter's PIDs-per-request limit from earlier stalls; lowered here when it stalls again. */
+    val limit: BatchLimit = BatchLimit(),
+    private val onLimitChanged: (BatchLimit) -> Unit = {},
 ) {
     @Volatile var status = ObdStatus()
         private set
     @Volatile private var running = false
     private var thread: Thread? = null
     private var transport: ObdTransport? = null
+
+    /** Stalls in this recording, and whether it polled the car at all (for [BatchLimit.afterDrive] at stop). */
+    @Volatile var stalls = 0
+        private set
+    @Volatile var polled = false
+        private set
+    /** PIDs in the benchmark request that stalled (0: it was polling, asking for up to [maxBatch]). */
+    private var benchAsked = 0
 
     /** Snapshot for recording metadata; written from the OBD thread, read at stop. */
     val summary = JSONObject()
@@ -108,6 +120,7 @@ class ObdRecorder(
                 t.use { runConnected(it) }
             } catch (e: Exception) {
                 if (!running) break
+                if (e is ObdStalled) onStall()
                 if (status.state == "polling") wait = 500L
                 event("disconnected", e.toString())
                 setState("disconnected", "${e.message ?: e} — retrying in ${"%.1f".format(wait / 1000.0)}s")
@@ -119,6 +132,21 @@ class ObdRecorder(
             sleep(wait)
             if (wait == backoffMs) backoffMs = minOf(backoffMs * 2, 30_000L)
         }
+    }
+
+    private fun onStall() {
+        stalls++
+        summary.put("stalls", stalls)
+        if (cfg.optInt("maxPidsPerRequest", 0) > 0) return // set by hand: leave it
+        val asked = benchAsked.takeIf { it > 0 } ?: maxBatch
+        benchAsked = 0
+        val before = limit.cap
+        val cap = limit.afterStall(asked)
+        onLimitChanged(limit)
+        if (cap == before) return
+        if (maxBatch > cap) maxBatch = cap
+        status = status.copy(maxBatch = maxBatch)
+        event("batch_lowered", "stalled asking for $asked PIDs at once; at most $cap per request from now on")
     }
 
     /** Runs until [running] goes false or the link fails (throws). Visible for tests. */
@@ -323,7 +351,7 @@ class ObdRecorder(
         val bench = JSONObject()
         val fastCfg = Config.hexList(cfg.optJSONArray("fast"))
         val candidates = (fastCfg.filter { it in supported } + supported.filter { it !in fastCfg })
-            .filter { Pids.all.containsKey(it) }.take(6)
+            .filter { Pids.all.containsKey(it) }.take(if (limit.cap > 0) minOf(limit.cap, BatchLimit.MAX) else BatchLimit.MAX)
         if (candidates.isEmpty()) {
             maxBatch = 1
             return
@@ -333,7 +361,10 @@ class ObdRecorder(
             var allOk = true
             repeat(reps) {
                 val r = s.cmd("01" + pids.joinToString("") { Pids.hex(it) }, cfg.optLong("requestTimeoutMs", 2_000))
-                if (r.status == ElmStatus.TIMEOUT) throw ObdDisconnected("timeout during benchmark")
+                if (r.status == ElmStatus.TIMEOUT) {
+                    benchAsked = pids.size
+                    throw ObdStalled("timeout during benchmark")
+                }
                 val got = ObdParser.parse(r.lines, protocol).flatMap { Mode01.split(it.payload, pids) }.map { it.pid }.toSet()
                 if (!got.containsAll(pids)) allOk = false
                 lat += r.latencyNs
@@ -383,6 +414,7 @@ class ObdRecorder(
         val forced = cfg.optInt("maxPidsPerRequest", 0)
         maxBatch = if (forced > 0) forced else maxOf(1, best)
         bench.put("chosenBatch", maxBatch)
+        if (limit.cap > 0) bench.put("stallLimit", limit.cap)
         summary.put("benchmark", bench)
         val now = nanoTime()
         sink.emit("obd_bench", now, JsonLine("obd_bench").n("rx", now).raw("b", bench.toString()).build())
@@ -407,6 +439,7 @@ class ObdRecorder(
 
     private fun poll(s: ElmSession) {
         setState("polling")
+        polled = true
         // Airflow and the commanded air-fuel ratio in every request (see PollScheduler), unless the
         // config names others ("everyRequest": [] turns it off).
         val pinned = cfg.optJSONArray("everyRequest")?.let { Config.hexList(it).toSet() } ?: setOf(0x10, 0x44)
@@ -435,7 +468,7 @@ class ObdRecorder(
             if (rvIntervalNs > 0 && now - lastRv >= rvIntervalNs) {
                 lastRv = now
                 val rv = s.cmd("ATRV")
-                if (rv.status == ElmStatus.TIMEOUT && ++timeouts >= maxTimeouts) throw ObdDisconnected("$timeouts consecutive timeouts")
+                if (rv.status == ElmStatus.TIMEOUT && ++timeouts >= maxTimeouts) throw ObdStalled("$timeouts consecutive timeouts")
                 rv.lines.firstOrNull()?.let { v ->
                     status = status.copy(adapterVolts = v)
                     sink.emit("obd:adapter_v", rv.doneNs, JsonLine("obd_adapter").n("rx", rv.doneNs).s("rv", v).build())
@@ -449,7 +482,7 @@ class ObdRecorder(
             val pids = batch.map { it.pid }
             val r = s.cmd("01" + pids.joinToString("") { Pids.hex(it) }, timeoutMs)
             when (r.status) {
-                ElmStatus.TIMEOUT -> if (++timeouts >= maxTimeouts) throw ObdDisconnected("$timeouts consecutive timeouts")
+                ElmStatus.TIMEOUT -> if (++timeouts >= maxTimeouts) throw ObdStalled("$timeouts consecutive timeouts")
                 ElmStatus.ERROR -> if (++errors >= 5) {
                     event("vehicle_lost", r.lines.joinToString(" / "))
                     return // back to discovery; car probably switched off

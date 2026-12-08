@@ -200,6 +200,11 @@ object Prefs {
     /** Drives in a row that ended without the OBD adapter working (see DriveWatch.adapterFailed). */
     fun adapterFailedDrives(c: Context) = sp(c).getInt("adapterFailedDrives", 0)
     fun setAdapterFailedDrives(c: Context, n: Int) = sp(c).edit().putInt("adapterFailedDrives", n).apply()
+    /** An adapter's PIDs-per-request limit learned from its stalls (see BatchLimit). */
+    fun obdBatchLimit(c: Context, address: String) =
+        app.fuelish.obd.BatchLimit(sp(c).getInt("obdBatchCap:$address", 0), sp(c).getInt("obdCleanDrives:$address", 0))
+    fun setObdBatchLimit(c: Context, address: String, l: app.fuelish.obd.BatchLimit) =
+        sp(c).edit().putInt("obdBatchCap:$address", l.cap).putInt("obdCleanDrives:$address", l.cleanDrives).apply()
     /** Latest regional gas prices for the spoken summary: {"fetchedMs", "prices": {region: $/gal}} (see GasPrice). */
     fun gasPrices(c: Context): String? = sp(c).getString("gasPrices", null)
     fun setGasPrices(c: Context, json: String) = sp(c).edit().putString("gasPrices", json).apply()

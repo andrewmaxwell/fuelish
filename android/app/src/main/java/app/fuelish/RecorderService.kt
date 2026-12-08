@@ -227,8 +227,12 @@ class RecorderService : Service() {
                 RecorderState.status.value = RecorderState.status.value.copy(obd = app.fuelish.obd.ObdStatus(state = "off", detail = reason))
                 return
             }
-            obd = ObdRecorder(o, { BluetoothSppTransport.connect(ctx, o.getString("deviceAddress")) }, writer, SystemClock::elapsedRealtimeNanos)
-                .also { it.start() }
+            val address = o.getString("deviceAddress")
+            obd = ObdRecorder(
+                o, { BluetoothSppTransport.connect(ctx, address) }, writer, SystemClock::elapsedRealtimeNanos,
+                limit = Prefs.obdBatchLimit(ctx, address),
+                onLimitChanged = { Prefs.setObdBatchLimit(ctx, address, it) },
+            ).also { it.start() }
         }
 
         private fun event(ev: String, detail: String = "") {
@@ -430,7 +434,12 @@ class RecorderService : Service() {
                 null -> {}
             }
             sensors.stop()
-            obd?.stop()
+            obd?.let { o ->
+                o.stop()
+                // A drive read without a stall counts toward asking for more PIDs per request again.
+                o.limit.afterDrive(o.polled, o.stalls)
+                Prefs.setObdBatchLimit(ctx, cfg.obd.optString("deviceAddress"), o.limit)
+            }
             power.sample()
             var chunkCount = writer.stop()
             sensorThread.quitSafely()
@@ -468,8 +477,11 @@ class RecorderService : Service() {
             // short ride in someone else's car): nothing was uploaded, and it goes. Unless you stopped it yourself.
             // Nor does a drive with other signs of being in your own car (the adapter's link came up, or a
             // paired car stereo), once it actually went somewhere.
+            // Nor one already kept without the engine: it has been uploading since, and deleting the phone's
+            // copy then left the server a half-sent trip stuck "recording" (Dec 5: kept at the 2-minute
+            // adapter wait, discarded at stop for being under 0.3 mi).
             val ownCar = autoStop?.ownCarEvidence == true && tally.miles >= 0.3
-            val discard = detected && !adapterProven && reason != "manual" && !ownCar
+            val discard = detected && !adapterProven && !keptSaid && reason != "manual" && !ownCar
             if (detected && !adapterProven && !discard) synchronized(meta) {
                 meta.remove("awaitingAdapter")
                 store.writeMeta(id, meta)
