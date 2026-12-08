@@ -183,6 +183,10 @@ const Costs = (() => {
   // compared with its bin. A cold start only counts when at least MIN_MATCHED of its warm-up seconds
   // have a bin backed by 30+ warm seconds: an unknown isn't reported as zero. It's still only a rough
   // association (same speed and acceleration, not the same road, grade or load).
+  // A cold start that ends before the engine warms (most short trips: this Civic takes ~10 minutes of
+  // driving to reach 80 °C, and settles at only 80–83 °C) goes in `.short` instead, its whole length
+  // compared with warm driving: it never stops paying for being cold. Counting only drives that warmed
+  // up left out ~53 of ~62 cold starts (to Dec 8), the ones it costs most.
   const MIN_MATCHED = 0.8;
   function coldStarts(trips) {
     const base = new Map();
@@ -198,26 +202,29 @@ const Costs = (() => {
       const b = base.get(k) || base.set(k, [0, 0]).get(k);
       b[0] += r.fuelGs; b[1]++;
     }
-    const cold = [];
+    const cold = [], short = [];
     let unmatched = 0;
     for (const t of trips) {
       const rows = t.rows, first = rows.find((r) => r.coolant != null);
       if (!first || first.coolant >= 50) continue;
-      let extraG = 0, warmAt = null, secs = 0, matched = 0;
+      let extraG = 0, warmAt = null, secs = 0, matched = 0, warmG = 0;
       for (let i = 1; i < rows.length; i++) {
         const r = rows[i], dt = (r.t - rows[i - 1].t) / 1000;
         if (r.coolant != null && r.coolant >= 80) { warmAt = r.t; break; }
         if (dt <= 0 || dt > 2.5 || r.fuelGs == null || r.speed == null) continue;
         secs += dt;
         const b = base.get(bin(r, rows[i - 1]));
-        if (b && b[1] >= 30) { extraG += (r.fuelGs - b[0] / b[1]) * dt; matched += dt; }
+        if (b && b[1] >= 30) { extraG += (r.fuelGs - b[0] / b[1]) * dt; warmG += (b[0] / b[1]) * dt; matched += dt; }
       }
-      if (!warmAt || !secs) continue;
+      if (!secs) continue;
       if (matched / secs < MIN_MATCHED) { unmatched++; continue; }
-      // Scale the matched part up to the whole warm-up.
-      cold.push({ t, extraGal: Math.max(0, galOf(extraG * (secs / matched))), warmMs: warmAt - rows[0].t, price: t.gas?.price, matched: matched / secs });
+      // Scale the matched part up to the whole warm-up (or the whole drive, for one that never warmed).
+      const extraGal = Math.max(0, galOf(extraG * (secs / matched))), price = t.gas?.price, share = matched / secs;
+      if (warmAt) cold.push({ t, extraGal, warmMs: warmAt - rows[0].t, price, matched: share });
+      else short.push({ t, extraGal, extraShare: warmG > 0 ? extraG / warmG : null, ms: rows.at(-1).t - rows[0].t, endCoolant: rows.findLast((r) => r.coolant != null).coolant, price, matched: share });
     }
     cold.unmatched = unmatched;
+    cold.short = short;
     return cold;
   }
 
@@ -345,13 +352,28 @@ const Costs = (() => {
 
       // Cold starts.
       const c = host.querySelector("#cost-cold");
+      const short = cold.short, nCold = cold.length + short.length;
+      let shortHtml = "";
+      if (short.length) {
+        const extraAll = short.reduce((a, x) => a + x.extraGal, 0);
+        const priced = short.filter((x) => (x.price ?? price) != null);
+        const costAll = priced.reduce((a, x) => a + x.extraGal * (x.price ?? price), 0);
+        const pct = median(short.map((x) => x.extraShare));
+        shortHtml = `<p class="lede">${short.length === nCold ? `${short.length === 1 ? "That cold start" : `All ${short.length} cold starts`}` : `${short.length} of your ${nCold} cold starts`} ended before the engine warmed up
+          (a median of ${fmtMin(median(short.map((x) => x.ms)) / 60000)}, finishing around ${Math.round(median(short.map((x) => x.endCoolant)))} °C). Cold the whole way, ${short.length === 1 ? "it" : "they"} burned${pct > 0.005 ? ` about ${Math.round(pct * 100)}%` : ""} more than the same driving warm:
+          roughly ${gasAmount(extraAll)} in all${priced.length ? `, about ${money(costAll)}` : ""}. Trips like these cost the most per mile; combining them, or walking the shortest, saves the most.</p>`;
+      }
       if (cold.length) {
         const extra = median(cold.map((x) => x.extraGal)), warm = median(cold.map((x) => x.warmMs));
         const each = extra * (price ?? 0);
         c.innerHTML = `<h2>Cold starts</h2>
           <p class="lede">From a cold engine, warming up takes about ${fmtMin(warm / 60000)} and burns roughly ${gasAmount(extra)} more than driving at the same speeds warm${price != null ? `: about ${cents(each)} each time` : ""} (median of ${cold.length} cold start${cold.length === 1 ? "" : "s"}).
           Errands chained into one outing pay this once; separate trips hours apart pay it each time.</p>
+          ${shortHtml}
           <p class="hint">A rough comparison: warm driving is matched by speed and whether you were speeding up or slowing, not by road, hill or load.${cold.unmatched ? ` ${cold.unmatched} cold start${cold.unmatched === 1 ? "" : "s"} had too little comparable warm driving and ${cold.unmatched === 1 ? "isn't" : "aren't"} counted.` : ""}</p>`;
+      } else if (short.length) {
+        c.innerHTML = `<h2>Cold starts</h2>${shortHtml}
+          <p class="hint">A rough comparison: warm driving is matched by speed and whether you were speeding up or slowing, not by road, hill or load. None of these drives lasted long enough to say how long a full warm-up takes.</p>`;
       } else c.innerHTML = `<h2>Cold starts</h2><p class="lede">${cold.unmatched ? `${plural(cold.unmatched, "cold start")} recorded, but not enough warm driving at the same speeds to compare against yet.` : "No cold starts with coolant readings yet."}</p>`;
     }
     render();

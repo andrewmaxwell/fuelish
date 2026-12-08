@@ -657,7 +657,7 @@ export function haversine(la1: number, lo1: number, la2: number, lo2: number): n
 // hasn't been heard from in this long was abandoned (the phone lost or deleted its copy, as a
 // discarded drive once did after uploading part of itself), so it's shown as interrupted instead of
 // live forever. Only how it's shown: the stored status is left alone, so a late upload still lands.
-export const STALE_RECORDING_MS = 6 * 3600_000;
+const STALE_RECORDING_MS = 6 * 3600_000;
 export function shownStatus(status: string, updatedAtMs: number, nowMs: number): string {
   return status === "recording" && nowMs - updatedAtMs > STALE_RECORDING_MS ? "interrupted" : status;
 }

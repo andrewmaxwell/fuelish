@@ -185,6 +185,23 @@ test("a cold start without a comparable warm baseline is unknown, not zero", () 
   assert.equal(res.unmatched, 1);
 });
 
+test("a cold start that ends before warming up is counted as a short trip, its whole length", () => {
+  // Warm baseline: 40 km/h steady at 0.8 g/s. A short trip: the same speed at 1.0 g/s, ending at 60 °C.
+  const warm = { r: { id: "w" }, rows: Array.from({ length: 60 }, (_, i) => ({ t: i * 1000, coolant: 85, speed: 40, rpm: 1500, fuelGs: 0.8 })) };
+  const short = { r: { id: "s" }, gas: { price: 3 }, rows: Array.from({ length: 300 }, (_, i) => ({ t: i * 1000, coolant: 20 + i * 0.135, speed: 40, rpm: 1500, fuelGs: 1 })) };
+  const warmsUp = { r: { id: "c" }, rows: Array.from({ length: 60 }, (_, i) => ({ t: i * 1000, coolant: i < 50 ? 20 + i : 85, speed: 40, rpm: 1500, fuelGs: i < 50 ? 1 : 0.8 })) };
+  const res = all.Costs.coldStarts([warm, short, warmsUp]);
+  assert.deepEqual([...res.map((x) => x.t.r.id)], ["c"]);
+  assert.equal(res.short.length, 1);
+  const s = res.short[0];
+  assert.equal(s.t.r.id, "s");
+  assert.ok(Math.abs(s.extraShare - 0.25) < 1e-9, String(s.extraShare));
+  assert.equal(s.ms, 299000);
+  assert.ok(s.endCoolant < 80);
+  // 299 s × 0.2 g/s extra.
+  assert.ok(Math.abs(s.extraGal - (299 * 0.2) / 745 / 3.78541) < 1e-9, String(s.extraGal));
+});
+
 test("unrelated loops from home aren't one leaderboard; a repeated loop is", () => {
   const home = [38.6, -90.3];
   const loop = (id, t, bend, far) => rec(id, t, Array.from({ length: 20 }, (_, i) => {
